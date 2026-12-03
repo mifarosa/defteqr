@@ -46,7 +46,8 @@
 <canvas id="canvas" hidden></canvas>
 <input type="file" id="fileInput" accept="image/*" hidden>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jsQR/1.4.0/jsQR.min.js"></script>
+<!-- Pinned with a Subresource Integrity hash (of jsqr@1.4.0/dist/jsQR.js from npm): the browser refuses the file if the CDN ever serves something else. -->
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js" integrity="sha384-b5Ya4Bq3qCyz39m2ISh+4DxjAIljdeFwK/BsXLuj9gugaNwAcj/ia15fxNZL9Nlx" crossorigin="anonymous"></script>
 <script>
 const KEY = 'defteqr.v1';
 const $ = s => document.querySelector(s);
@@ -60,7 +61,19 @@ const save = () => localStorage.setItem(KEY, JSON.stringify(db));
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
 let current = null;       // açık defterin id'si
-let stream = null, scanning = false, lastText = '', lastAt = 0;
+let stream = null, scanning = false, lastText = '', lastAt = 0, lastFrame = 0;
+const SCAN_EVERY_MS = 120;  // ~8 decodes per second is plenty and spares the battery
+const SCAN_MAX_SIDE = 800;  // decode a downscaled frame; QR codes stay readable
+
+// Draws a video frame or image onto the hidden canvas (downscaled) and decodes it.
+function decode(source, width, height) {
+  const scale = Math.min(1, SCAN_MAX_SIDE / Math.max(width, height));
+  const w = Math.round(width * scale), h = Math.round(height * scale);
+  const c = $('#canvas'), ctx = c.getContext('2d', { willReadFrequently: true });
+  c.width = w; c.height = h;
+  ctx.drawImage(source, 0, 0, w, h);
+  return jsQR(ctx.getImageData(0, 0, w, h).data, w, h);
+}
 
 function toast(msg) {
   const t = $('#toast'); t.textContent = msg; t.classList.add('show');
@@ -173,14 +186,12 @@ function stopCamera() {
   const b = $('#camBtn'); if (b) b.textContent = '📷 Kamerayı aç';
 }
 
-function tick() {
+function tick(now) {
   if (!scanning) return;
   const v = $('#video');
-  if (v && v.readyState === v.HAVE_ENOUGH_DATA) {
-    const c = $('#canvas'), ctx = c.getContext('2d', { willReadFrequently: true });
-    c.width = v.videoWidth; c.height = v.videoHeight;
-    ctx.drawImage(v, 0, 0);
-    const code = jsQR(ctx.getImageData(0, 0, c.width, c.height).data, c.width, c.height);
+  if (v && v.readyState === v.HAVE_ENOUGH_DATA && now - lastFrame >= SCAN_EVERY_MS) {
+    lastFrame = now;
+    const code = decode(v, v.videoWidth, v.videoHeight);
     if (code && code.data) addScan(code.data);
   }
   requestAnimationFrame(tick);
@@ -191,23 +202,47 @@ $('#fileInput').onchange = e => {
   if (!f || !current) return;
   const img = new Image();
   img.onload = () => {
-    const c = $('#canvas'), ctx = c.getContext('2d', { willReadFrequently: true });
-    c.width = img.width; c.height = img.height; ctx.drawImage(img, 0, 0);
-    const code = jsQR(ctx.getImageData(0, 0, c.width, c.height).data, c.width, c.height);
-    code ? addScan(code.data) : toast('Görselde QR bulunamadı');
     URL.revokeObjectURL(img.src);
+    if (!window.jsQR) return toast('QR kütüphanesi yüklenemedi (internet?)');
+    // A photo is tried at full size first (small codes in big photos), then downscaled.
+    const code = jsQRFull(img) || decode(img, img.width, img.height);
+    code ? addScan(code.data) : toast('Görselde QR bulunamadı');
   };
   img.src = URL.createObjectURL(f);
 };
 
+// Full-resolution decode, used for still images only.
+function jsQRFull(img) {
+  const c = $('#canvas'), ctx = c.getContext('2d', { willReadFrequently: true });
+  c.width = img.width; c.height = img.height; ctx.drawImage(img, 0, 0);
+  return jsQR(ctx.getImageData(0, 0, c.width, c.height).data, c.width, c.height);
+}
+
 /* ---------- Dışa aktar / yeniden adlandır ---------- */
+// A QR code can hold anything, e.g. "=HYPERLINK(...)". Excel and Sheets run cells that start
+// with = + - @ (or a tab / carriage return) as formulas, so such cells get a leading apostrophe.
+const csvCell = x => {
+  const safe = /^[=+\-@\t\r]/.test(x) ? "'" + x : x;
+  return `"${safe.replace(/"/g, '""')}"`;
+};
+
+// ASCII file name that still reads well: "Müşteri Listesi" -> "Musteri_Listesi"
+// (some browsers drop a non-ASCII download name and save it as "download").
+const TR_ASCII = { ç:'c', ğ:'g', ı:'i', ö:'o', ş:'s', ü:'u', Ç:'C', Ğ:'G', İ:'I', Ö:'O', Ş:'S', Ü:'U' };
+const fileName = name => name
+  .replace(/[çğıöşüÇĞİÖŞÜ]/g, c => TR_ASCII[c])
+  .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  .replace(/[^\w\-]+/g, '_').replace(/^_+|_+$/g, '') || 'defter';
+
 function exportCsv() {
   const n = nb();
   const rows = [['Tarih', 'Değer'], ...n.scans.map(s => [new Date(s.time).toISOString(), s.text])];
-  const csv = '﻿' + rows.map(r => r.map(x => `"${x.replace(/"/g, '""')}"`).join(',')).join('\n');
+  const csv = '\ufeff' + rows.map(r => r.map(csvCell).join(',')).join('\r\n');
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
-  a.download = n.name.replace(/[^\w\-]+/g, '_') + '.csv'; a.click();
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  a.download = fileName(n.name) + '.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
 $('#renameBtn').onclick = () => {
